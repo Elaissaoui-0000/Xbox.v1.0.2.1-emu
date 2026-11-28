@@ -387,28 +387,132 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    ram_idle_for_tier(
+        effective,
+        keep_freed() && !crate::residency::limited_host_ram(),
+        crate::residency::constrained_host_ram(),
+    )
 }
 
+#[cfg(test)]
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
+    ram_idle_for_tier(avail_phys, keep, false)
+}
+
+fn ram_idle_for_tier(avail_phys: Option<u64>, keep: bool, constrained: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const KEPT_MS: u64 = 300_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
         return KEPT_MS;
     }
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
-    const HIGH_MS: u64 = 2_000;
+    let (normal_ms, moderate_ms, high_ms) = if constrained {
+        (5_000, 2_500, 1_200)
+    } else {
+        (10_000, 5_000, 2_000)
+    };
     let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+        return normal_ms;
     };
     if avail < 2 * GIB {
-        HIGH_MS
+        high_ms
     } else if avail < 4 * GIB {
-        MODERATE_MS
+        moderate_ms
     } else {
-        NORMAL_MS
+        normal_ms
     }
+}
+
+fn adapter_name(desc: &DXGI_ADAPTER_DESC1) -> String {
+    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    String::from_utf16_lossy(&desc.Description[..len])
+}
+
+fn pick_adapter_candidate(candidates: &[(usize, bool)]) -> Option<usize> {
+    const MIN_DISCRETE_VRAM: usize = 256 << 20;
+    candidates
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|&(_, (vram, sw))| !sw && vram >= MIN_DISCRETE_VRAM)
+        .map(|(i, _)| i)
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, (_, sw))| !sw)
+                .max_by_key(|&(_, (vram, _))| vram)
+                .map(|(i, _)| i)
+        })
+}
+
+/// Selects the host DXGI adapter, honoring `VICTORY_ADAPTER` (0-based DXGI
+/// index or case-insensitive name substring) or preferring a discrete
+/// high-performance hardware GPU (`IDXGIFactory6` + dedicated VRAM filter so
+/// Optimus laptops do not land on an iGPU or virtual display adapter).
+pub(crate) fn preferred_adapter() -> Option<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> {
+    // SAFETY: plain DXGI adapter enumeration.
+    unsafe {
+        let asked = std::env::var("VICTORY_ADAPTER")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        if let Some(ref spec) = asked {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            if let Ok(index) = spec.parse::<u32>()
+                && let Ok(adapter) = factory.EnumAdapters1(index)
+                && let Ok(desc) = adapter.GetDesc1()
+            {
+                return Some((adapter, desc));
+            }
+            let needle = spec.to_ascii_lowercase();
+            for i in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                if adapter_name(&desc).to_ascii_lowercase().contains(&needle) {
+                    return Some((adapter, desc));
+                }
+            }
+            tracing::warn!(
+                adapter = spec,
+                "VICTORY_ADAPTER matched no DXGI adapter; falling back to high-performance selection"
+            );
+        }
+
+        let mut candidates: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = Vec::new();
+        if let Ok(factory6) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            for i in 0.. {
+                let Ok(adapter) =
+                    factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                else {
+                    break;
+                };
+                if let Ok(desc) = adapter.GetDesc1() {
+                    candidates.push((adapter, desc));
+                }
+            }
+        }
+        if candidates.is_empty()
+            && let Ok(factory1) = CreateDXGIFactory1::<IDXGIFactory1>()
+        {
+            for i in 0.. {
+                let Ok(adapter) = factory1.EnumAdapters1(i) else { break };
+                if let Ok(desc) = adapter.GetDesc1() {
+                    candidates.push((adapter, desc));
+                }
+            }
+        }
+
+        let meta: Vec<(usize, bool)> = candidates
+            .iter()
+            .map(|(_, d)| (d.DedicatedVideoMemory, d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0))
+            .collect();
+        pick_adapter_candidate(&meta).map(|idx| candidates.swap_remove(idx))
+    }
+}
+
+pub(crate) fn preferred_adapter_info() -> Option<(String, windows::Win32::Foundation::LUID)> {
+    preferred_adapter().map(|(_, desc)| (adapter_name(&desc), desc.AdapterLuid))
 }
 
 /// How many references are held on a host object (its COM count): ours
@@ -910,6 +1014,18 @@ fn create() -> windows::core::Result<Host> {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
+        } else if let Some((adapter, desc)) = preferred_adapter()
+            && D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok()
+        {
+            tracing::info!(
+                adapter = %adapter_name(&desc),
+                vendor = format_args!("{:#06x}", desc.VendorId),
+                device = format_args!("{:#06x}", desc.DeviceId),
+                vram_mb = desc.DedicatedVideoMemory >> 20,
+                "selected DXGI adapter"
+            );
+            // Whether a GPU hang ends the run or freezes the PC (#1054).
+            crate::tdr::log();
         } else {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             // Whether a GPU hang ends the run or freezes the PC (#1054).
@@ -1962,6 +2078,8 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// The same for 16 GB host RAM (`constrained_host_ram`): 64 MiB.
+const SPARE_CONSTRAINED: u64 = 64 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
@@ -2044,7 +2162,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+                let limit = if crate::residency::constrained_host_ram() {
+                    SPARE_CONSTRAINED
+                } else if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
                     SPARE_MOST
@@ -11494,6 +11614,17 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::ram_idle_for(Some(12 << 30), true), 300_000);
         assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 10_000);
         assert_eq!(super::ram_idle_for(None, true), 10_000);
+        assert_eq!(super::ram_idle_for_tier(Some(8 << 30), false, true), 5_000);
+        assert_eq!(super::ram_idle_for_tier(Some(3 << 30), false, true), 2_500);
+        assert_eq!(super::ram_idle_for_tier(Some(1 << 30), false, true), 1_200);
+        // Optimus / virtual adapter filtering: skips software & virtual 0-MB & 128-MB iGPU when 4-GB dGPU exists.
+        assert_eq!(
+            super::pick_adapter_candidate(&[(0, false), (128 << 20, false), (4096 << 20, true), (4095 << 20, false)]),
+            Some(3)
+        );
+        // iGPU-only system falls back to largest dedicated VRAM hardware adapter.
+        assert_eq!(super::pick_adapter_candidate(&[(0, false), (128 << 20, false), (0, true)]), Some(1));
+        assert_eq!(super::pick_adapter_candidate(&[(0, true)]), None);
         let gib = 1024 * 1024 * 1024;
         // Normal (>= 4 GiB)
         assert_eq!(ram_idle_ms(Some(8 * gib)), 10_000);

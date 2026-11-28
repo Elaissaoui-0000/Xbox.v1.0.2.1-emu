@@ -43,7 +43,8 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let keep = crate::host::keep_freed() && !pressure;
+    let limit = texture_spares(memory, keep);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
@@ -52,17 +53,49 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
+        let staging_limit = staging_spares(
+            crate::residency::critical_commit(),
+            pressure,
+            crate::residency::constrained_host_ram(),
+            keep,
+        );
         pool.reclaim(tick, staging_limit, true);
     }
 }
 
+fn default_texture_spares(budget: u64) -> usize {
+    const GIB: u64 = 1 << 30;
+    if budget <= 6 * GIB {
+        4
+    } else if budget <= 10 * GIB {
+        16
+    } else {
+        SPARE_KEPT
+    }
+}
+
+fn texture_spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    match memory {
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => {
+            default_texture_spares(budget)
+        }
+        _ => SPARE,
+    }
+}
+
+fn staging_spares(critical: bool, pressure: bool, constrained: bool, keep: bool) -> usize {
+    if critical {
+        0
+    } else if pressure {
+        1
+    } else if keep {
+        if constrained { 3 } else { STAGING_KEPT }
+    } else {
+        SPARE
+    }
+}
+
+#[cfg(test)]
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
@@ -748,6 +781,15 @@ mod tests {
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+
+        const GIB: u64 = 1 << 30;
+        assert_eq!(texture_spares(Some([4 * GIB, 2 * GIB, 0, 0]), true), 4);
+        assert_eq!(texture_spares(Some([8 * GIB, 2 * GIB, 0, 0]), true), 16);
+        assert_eq!(texture_spares(Some([16 * GIB, 2 * GIB, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(staging_spares(false, false, true, true), 3);
+        assert_eq!(staging_spares(false, false, false, true), STAGING_KEPT);
+        assert_eq!(staging_spares(false, true, false, true), 1);
+        assert_eq!(staging_spares(true, false, false, true), 0);
     }
 
     #[test]

@@ -95,11 +95,28 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+/// Host has `<= 20 GiB` of physical RAM (16 GB laptops/desktops): tighter
+/// staging ceilings, pool caps, and earlier memory-pressure shedding.
+pub(crate) fn constrained_host_ram() -> bool {
+    static CONSTRAINED: OnceLock<bool> = OnceLock::new();
+    *CONSTRAINED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 20 * GIB))
+}
+
+#[cfg(test)]
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
-        physical < 5 * GIB || commit < 6 * GIB
+    next_pressure_for(was, physical, commit, false)
+}
+
+fn next_pressure_for(was: bool, physical: u64, commit: u64, constrained: bool) -> bool {
+    let (enter_phys, leave_phys, enter_commit, leave_commit) = if constrained {
+        (4 * GIB, 6 * GIB, 5 * GIB, 7 * GIB)
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        (3 * GIB, 5 * GIB, 4 * GIB, 6 * GIB)
+    };
+    if was {
+        physical < leave_phys || commit < leave_commit
+    } else {
+        physical <= enter_phys || commit <= enter_commit
     }
 }
 
@@ -109,7 +126,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for(was, physical, commit, constrained_host_ram());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -148,11 +165,24 @@ pub(crate) fn critical_commit() -> bool {
 
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
+#[cfg(test)]
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
+    prefetch_limit_for(bytes, pressure, critical, limited, false, staging)
+}
+
+pub(crate) fn prefetch_limit_for(
+    bytes: u64,
+    pressure: bool,
+    critical: bool,
+    limited: bool,
+    constrained: bool,
+    staging: u64,
+) -> u64 {
+    let staging_ceiling = if constrained { 512 << 20 } else { GIB };
     if critical {
         bytes.min(16 << 20)
-    } else if pressure || (limited && staging >= GIB) {
-        bytes.min(64 << 20)
+    } else if pressure || (limited && staging >= staging_ceiling) {
+        bytes.min(if constrained { 48 << 20 } else { 64 << 20 })
     } else {
         bytes
     }
@@ -197,5 +227,11 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+
+        assert!(next_pressure_for(false, 4 * GIB, 16 * GIB, true));
+        assert!(next_pressure_for(true, 5 * GIB, 16 * GIB, true));
+        assert!(!next_pressure_for(true, 6 * GIB, 7 * GIB, true));
+        assert_eq!(prefetch_limit_for(512 << 20, false, false, true, true, 512 << 20), 48 << 20);
+        assert_eq!(prefetch_limit_for(512 << 20, false, false, true, true, (512 << 20) - 1), 512 << 20);
     }
 }

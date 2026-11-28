@@ -1797,12 +1797,40 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
 /// memory in use by this process is under nine tenths of the budget the system
 /// gives it ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB`
-/// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
-/// which ended runs 20 and 24.
+/// sets an additional upper bound on those copies' bytes without bypassing
+/// the DXGI usage and reserved-room checks). Past the budget the system moves
+/// the card's memory into the PC's, which ended runs 20 and 24.
+#[cfg(any(windows, test))]
+fn has_vram_room(used: u64, texture_room: u64, card_kept: u64, targets_kept: u64, line: u64) -> bool {
+    used.saturating_sub(texture_room) + card_kept + targets_kept < line
+}
+
+#[cfg(any(windows, test))]
+fn room_with(
+    memory: Option<[u64; 4]>,
+    filled: u64,
+    limit: Option<u64>,
+    vram_room: impl FnOnce(u64, u64) -> bool,
+) -> bool {
+    const WITHOUT_BUDGET: u64 = 4 << 30;
+    if let Some(limit) = limit
+        && filled >= limit
+    {
+        return false;
+    }
+    let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
+    if filled < floor {
+        return true;
+    }
+    match memory {
+        Some([budget, used, ..]) => vram_room(budget, used),
+        None => filled < WITHOUT_BUDGET,
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
@@ -1811,24 +1839,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
-        return filled < limit;
-    }
-    let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
-    if filled < floor {
-        return true;
-    }
-    match memory {
-        // What is kept for card copies of title buffers not made yet
-        // (`crate::shadow::card_room_kept`) and for the render targets a
-        // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used.
-        Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget)
-        }
-        None => filled < WITHOUT_BUDGET,
-    }
+    // What is kept for card copies of title buffers not made yet
+    // (`crate::shadow::card_room_kept`) and for the render targets a
+    // world makes in its first frame ([`targets_room_kept`]) counts as
+    // used.
+    room_with(memory, filled, limit, |budget, used| {
+        has_vram_room(
+            used,
+            crate::pool::texture_room(),
+            crate::shadow::card_room_kept(),
+            targets_room_kept(),
+            room_line(budget),
+        )
+    })
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -1858,16 +1881,38 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// (2026-11-26 diag run 16:28, 10:59:54: 8,722 MB in use + 836 MB kept
 /// for targets against a line of 9,527 MB). The reserve comes back when
 /// the targets grow by 64 MiB again (a new scene's), for as long again.
+#[cfg(any(windows, test))]
+fn default_targets_room_mb(vram_budget: Option<u64>) -> u64 {
+    const GIB: u64 = 1 << 30;
+    match vram_budget {
+        Some(b) if b <= 6 * GIB => 384,
+        Some(b) if b <= 10 * GIB => 1024,
+        Some(b) if b <= 14 * GIB => 2048,
+        _ => 3072,
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ENV_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    let env_mb = *ENV_MB.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map(|mb| mb.min(8192) << 20)
     });
+    let most = match env_mb {
+        Some(bytes) => bytes,
+        None => match MOST.get().copied() {
+            Some(bytes) => bytes,
+            None => match crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b) {
+                Some(budget) => *MOST.get_or_init(|| default_targets_room_mb(Some(budget)) << 20),
+                None => default_targets_room_mb(None) << 20,
+            },
+        },
+    };
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
@@ -1919,13 +1964,9 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
 /// use, the free part of the texture blocks, what is kept for card copies
 /// of title buffers and for render targets, and the line. `None` without
-/// the system's numbers, or under `VICTORY_TEXTURE_BUDGET_MB` (which
-/// weighs the textures' own bytes instead).
+/// the system's numbers.
 #[cfg(windows)]
 pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
-    if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
-        return None;
-    }
     let [budget, used, ..] = memory?;
     Some(
         [
@@ -2240,6 +2281,11 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// shortcut: [`host_resource`] hands out the host texture without holding
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
+#[cfg(any(windows, test))]
+fn evicted_bytes(host_bytes: u64, tiled_given: Option<u64>) -> u64 {
+    tiled_given.unwrap_or(host_bytes)
+}
+
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
@@ -2343,11 +2389,12 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            let evicted = evicted_bytes(host.bytes, host.tiled.as_ref().map(|t| t.given_bytes()));
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
+            KINDS[3].fetch_add(evicted, Relaxed);
             went += 1;
-            bytes += host.bytes;
+            bytes += evicted;
             if first.is_none() {
                 first = Some(at);
             }
@@ -4822,6 +4869,14 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+
+        const GIB: u64 = 1 << 30;
+        assert_eq!(super::default_targets_room_mb(None), 3072);
+        assert_eq!(super::default_targets_room_mb(Some(4 * GIB)), 384);
+        assert_eq!(super::default_targets_room_mb(Some(6 * GIB)), 384);
+        assert_eq!(super::default_targets_room_mb(Some(8 * GIB)), 1024);
+        assert_eq!(super::default_targets_room_mb(Some(12 * GIB)), 2048);
+        assert_eq!(super::default_targets_room_mb(Some(16 * GIB)), 3072);
     }
 
     /// The room kept for render targets goes once the world's targets are
@@ -4880,5 +4935,44 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn room_treats_texture_budget_mb_as_upper_bound_only() {
+        const MIB: u64 = 1 << 20;
+        let budget = 3962 * MIB;
+        let line = budget / 100 * 78; // 78% room line (~3090 MiB)
+        let mem = |used_mb: u64| Some([budget, used_mb * MIB, 0, 0]);
+
+        // Below limit (1536 MiB) and below floor (990 MiB): allowed even if used is high.
+        assert!(super::room_with(mem(3500), 500 * MIB, Some(1536 * MIB), |_, u| {
+            super::has_vram_room(u, 0, 0, 0, line)
+        }));
+
+        // Below limit (1536 MiB), above floor (990 MiB), but DXGI used + kept >= line: refused!
+        assert!(!super::room_with(mem(2900), 1200 * MIB, Some(1536 * MIB), |_, u| {
+            super::has_vram_room(u, 64 * MIB, 16 * MIB, 384 * MIB, line)
+        }));
+
+        // Below limit (1536 MiB), above floor (990 MiB), DXGI used + kept < line: allowed!
+        assert!(super::room_with(mem(2500), 1200 * MIB, Some(1536 * MIB), |_, u| {
+            super::has_vram_room(u, 64 * MIB, 16 * MIB, 384 * MIB, line)
+        }));
+
+        // At or above limit (1536 MiB): refused even if DXGI usage is low.
+        assert!(!super::room_with(mem(1600), 1536 * MIB, Some(1536 * MIB), |_, u| {
+            super::has_vram_room(u, 0, 0, 0, line)
+        }));
+
+        // Limit below floor (e.g. 512 MiB < 990 MiB) still caps at 512 MiB.
+        assert!(!super::room_with(mem(1000), 512 * MIB, Some(512 * MIB), |_, _| true));
+    }
+
+    #[test]
+    fn let_go_idle_accounts_for_tiled_given_bytes() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::evicted_bytes(16 * MIB, None), 16 * MIB);
+        assert_eq!(super::evicted_bytes(0, Some(6 * MIB)), 6 * MIB);
+        assert_eq!(super::evicted_bytes(0, Some(0)), 0);
     }
 }

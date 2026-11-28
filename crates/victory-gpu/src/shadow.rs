@@ -176,6 +176,8 @@ pub(crate) fn cards() -> bool {
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
 /// - Unknown (`None`, e.g. WARP): `(16, 512)` MiB.
+/// - `<= 6 GiB` (4–6 GB cards): 16 MiB, and 19% of the budget clamped to
+///   512–768 MiB (`752 MiB` on a 3962 MiB RTX 3050 Laptop).
 /// - `<= 12 GiB` (8–12 GB cards, whose WDDM budget is below 12 GiB): 16 MiB,
 ///   and 18% of the budget between 512 and 2048 MiB. At 512 an RTX 4070
 ///   SUPER (budget 11,229 MB) kept 592 MB of copies on the card and 5.7 GB in
@@ -195,9 +197,12 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
         return (16, 512);
     };
     let budget_mb = budget_bytes >> 20;
+    const SIX_GIB_MB: u64 = 6 * 1024;
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
-    if budget_mb <= TWELVE_GIB_MB {
+    if budget_mb <= SIX_GIB_MB {
+        (16, (budget_mb * 19 / 100).clamp(512, 768))
+    } else if budget_mb <= TWELVE_GIB_MB {
         (16, (budget_mb * 18 / 100).clamp(512, 2048))
     } else if budget_mb < TWENTY_GIB_MB {
         (4, 2048)
@@ -502,14 +507,17 @@ fn window_card_most() -> u64 {
 }
 
 /// The default of [`window_card_most`], in MiB, from the card's budget in
-/// bytes: none when it is not known; 9% of it, at most 1024 MiB, from 8 GiB
-/// on. 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the copies of title
-/// buffers at 2048 ([`default_card_limits_mb`]), moved the reads of the
-/// title's allocator off the bus: the release build's gameplay went from
-/// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
+/// bytes: none when it is not known; 6% clamped to 192–256 MiB from 3 GiB
+/// on (`237 MiB` on 3962 MiB, gated at 80% VRAM by [`window_room_for`]);
+/// 9% of it, at most 1024 MiB, from 8 GiB on. 1024 on an RTX 4070 SUPER
+/// (budget 11,229 MB), with the copies of title buffers at 2048
+/// ([`default_card_limits_mb`]), moved the reads of the title's allocator
+/// off the bus: the release build's gameplay went from 3 to 21-25 fps
+/// (2026-11-26, log coolfox-20261126-140546).
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
         Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        Some(mb) if mb >= 3 * 1024 => (mb * 6 / 100).clamp(192, 256),
         _ => 0,
     }
 }
@@ -1348,21 +1356,30 @@ fn pooled(n: usize) -> Vec<u8> {
 /// [`Shadow::writing`]), and the page faults of filling it.
 fn snapshots_kept() -> usize {
     static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_SNAPSHOT_POOL")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| if crate::residency::constrained_host_ram() { 384 } else { 1024 })
+    })
 }
 
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
+/// the largest, and of those the largest one and the next ones up to `kept_bytes`
+/// in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    let kept_bytes: usize = if crate::residency::constrained_host_ram() {
+        192 << 20
+    } else {
+        512 << 20
+    };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        if kept > 0 && total > kept_bytes {
             break;
         }
         kept += 1;
@@ -5459,20 +5476,40 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// What shaders write there by address is not brought back, so the copy is
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
+fn default_memory_card_mb(vram_budget: Option<u64>) -> u64 {
+    const GIB: u64 = 1 << 30;
+    match vram_budget {
+        Some(b) if b <= 6 * GIB => 128,
+        Some(b) if b <= 10 * GIB => 1024,
+        _ => 4096,
+    }
+}
+
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
     }
-    // At most so much on the card's own memory (4 GiB unless
+    // At most so much on the card's own memory (`128 MiB` on `<= 6 GiB` cards,
+    // `1024 MiB` on `<= 10 GiB`, `4096 MiB` above unless
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
+    static ENV_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static USED: AtomicU64 = AtomicU64::new(0);
-    let most = *MOST.get_or_init(|| {
-        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
+    let env_mb = *ENV_MB.get_or_init(|| {
+        std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())
     });
+    let most = match env_mb {
+        Some(mb) => mb << 20,
+        None => match MOST.get().copied() {
+            Some(bytes) => bytes,
+            None => match host.video_memory().map(|[b, ..]| b) {
+                Some(budget) => *MOST.get_or_init(|| default_memory_card_mb(Some(budget)) << 20),
+                None => default_memory_card_mb(None) << 20,
+            },
+        },
+    };
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
@@ -5745,13 +5782,21 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        // Unknown (WARP / query failure): the old baseline. <= 12 GiB: 18% of
-        // the budget, 512 to 2048 MiB.
+        // Unknown (WARP / query failure): the old baseline. <= 6 GiB: 19%
+        // of the budget (512–768 MiB); 8–12 GiB: 18% (512–2048 MiB).
         assert_eq!(default_card_limits_mb(None), (16, 512));
         assert_eq!(default_card_limits_mb(Some(2 * GIB)), (16, 512));
+        assert_eq!(default_card_limits_mb(Some(3962 * MIB)), (16, 752));
+        assert_eq!(default_card_limits_mb(Some(4 * GIB)), (16, 768));
+        assert_eq!(default_card_limits_mb(Some(6 * GIB)), (16, 768));
         assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1474));
         assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2021));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 2048));
+        assert_eq!(super::default_memory_card_mb(None), 4096);
+        assert_eq!(super::default_memory_card_mb(Some(3962 * MIB)), 128);
+        assert_eq!(super::default_memory_card_mb(Some(4 * GIB)), 128);
+        assert_eq!(super::default_memory_card_mb(Some(8 * GIB)), 1024);
+        assert_eq!(super::default_memory_card_mb(Some(12 * GIB)), 4096);
 
         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
         assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
@@ -5776,7 +5821,10 @@ mod window_tests {
     fn window_room_follows_the_budget() {
         const GIB: u64 = 1 << 30;
         assert_eq!(super::default_window_card_mb(None), 0);
-        assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
+        assert_eq!(super::default_window_card_mb(Some(2 * GIB)), 0);
+        assert_eq!(super::default_window_card_mb(Some(3962 << 20)), 237);
+        assert_eq!(super::default_window_card_mb(Some(4 * GIB)), 245);
+        assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 256);
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
         assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
         assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 1024);

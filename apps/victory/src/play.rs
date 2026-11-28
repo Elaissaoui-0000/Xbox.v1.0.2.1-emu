@@ -55,7 +55,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_TEXTURE_CATCHUP", "0"),
     ("VICTORY_TEXTURE_STAGE_MS", "16"),
-    ("VICTORY_LEVELS_ON_DEMAND", "0"),
+    ("VICTORY_LEVELS_ON_DEMAND", "1"),
+    ("VICTORY_PLACED_ORDER", "1"),
+    ("VICTORY_FULLSCREEN", "1"),
+    ("VICTORY_FPS_LINE", "1"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
     ("VICTORY_POOL_SMALL", "0"),
@@ -95,29 +98,35 @@ const KEPT: &[&str] = &[
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
-const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
+const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
     /// The title's executable. Without it: `game_scarlett_master.exe` beside
     /// this program, else in the current folder.
     exe: Option<PathBuf>,
-    /// The Series S profile (1280x720 inside: faster, softer).
+    /// The Series X profile (more VRAM and RAM; heavier targets).
     #[arg(long)]
+    series_x: bool,
+    /// Compatibility alias: Series S is now the default profile.
+    #[arg(long, hide = true)]
     series_s: bool,
     /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
     /// upscaled by the title; 4k: the stock 3840x2160 output.
-    #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
+    #[arg(long, default_value = "1080to1440", value_parser = RESOLUTIONS)]
     res: String,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
-    #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
+    #[arg(long, default_value = "balanced", value_parser = DLSS_MODES)]
     dlss: String,
-    /// DLSS frame generation on from the start: frames shown for each one
-    /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
+    /// Frame generation: 2 to 6 frames shown for each one rendered (needs an
+    /// RTX 40 or later, or AMD FSR 3 FidelityFX DLLs).
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
     framegen: Option<u32>,
-    /// Frame generation not made ready at the start.
+    /// Reserve VRAM and swapchain state to toggle frame generation live in F1.
     #[arg(long)]
+    framegen_ready: bool,
+    /// Compatibility alias: frame generation standby is off by default to save VRAM.
+    #[arg(long, hide = true)]
     no_framegen_ready: bool,
     /// Which frame generation: auto (DLSS frame generation where the card has
     /// it, RTX 40 and later, else AMD FSR 3), dlss, or fsr (2X at most). FSR 3
@@ -126,7 +135,7 @@ pub(crate) struct Play {
     #[arg(long, default_value = "auto", value_parser = FG_TYPES)]
     fg_type: String,
     /// Frames a second at most (30: the title's own rate; 1000: no cap).
-    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: u32,
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
@@ -135,6 +144,16 @@ pub(crate) struct Play {
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
     pub(crate) preload: bool,
+}
+
+impl Play {
+    fn is_series_s(&self) -> bool {
+        !self.series_x || self.series_s
+    }
+
+    fn wants_framegen_ready(&self) -> bool {
+        self.framegen_ready && !self.no_framegen_ready
+    }
 }
 
 /// What a preload is, said before it begins.
@@ -211,7 +230,7 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
+    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.is_series_s(), |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
@@ -248,7 +267,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
         if framegen {
             framegen_x = Some(times);
-        } else if !o.no_framegen_ready {
+        } else if o.wants_framegen_ready() {
             framegen_x = Some(0); // ready, off
         }
         if let Some(x) = framegen_x {
@@ -263,7 +282,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
     // it only where DLSS frame generation does not run; fsr, DLSS frame generation is not asked.
     // The layer checks the files and the card and says at the start what runs and why not.
-    if fg_type != "dlss" && (framegen || !o.no_framegen_ready) {
+    if fg_type != "dlss" && (framegen || o.wants_framegen_ready()) {
         set("VICTORY_FSR_FRAMEGEN", "1");
         if fg_type == "fsr" {
             s.remove("VICTORY_FRAMEGEN");
@@ -437,7 +456,12 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
     s.insert(
         "VICTORY_MENU_ARGS".to_owned(),
-        format!("play {}{}", quoted(&exe), if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
+        format!(
+            "play {}{}{}",
+            quoted(&exe),
+            if !o.is_series_s() { " --series-x" } else { "" },
+            if o.wants_framegen_ready() { " --framegen-ready" } else { "" },
+        ),
     );
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
@@ -480,13 +504,15 @@ mod tests {
     fn options() -> Play {
         Play {
             exe: None,
+            series_x: false,
             series_s: false,
-            res: "1440".to_owned(),
-            dlss: "quality".to_owned(),
+            res: "1080to1440".to_owned(),
+            dlss: "balanced".to_owned(),
             framegen: None,
+            framegen_ready: false,
             no_framegen_ready: false,
             fg_type: "auto".to_owned(),
-            fps: 1000,
+            fps: 60,
             more: Vec::new(),
             preload: false,
         }
@@ -496,29 +522,37 @@ mod tests {
     fn a_plain_start_is_the_launchers() {
         let dir = Path::new(r"C:\nvidia");
         let (s, series_s) = settings(&options(), &[], Some(dir));
-        assert!(!series_s);
+        assert!(series_s);
         for (k, v) in SETTINGS {
             assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
         }
         let get = |k: &str| s.get(k).map(String::as_str);
-        assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
-        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
+        assert_eq!(get("VICTORY_NATIVE_1440P"), None);
+        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("balanced")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation ready, off, with a little memory held back for it
-        assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
-        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
-        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
-        assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+        // frame generation standby is off by default so 4 GB cards do not reserve FG VRAM
+        assert_eq!(
+            (get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X"), get("VICTORY_FSR_FRAMEGEN")),
+            (None, None, None)
+        );
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), None);
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
+        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("balanced"), Some("0")));
+        assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-s"), Some("60")));
     }
 
     #[test]
     fn without_nvidias_files_there_is_no_dlss() {
-        let (s, _) = settings(&options(), &[], None);
+        let (default_s, _) = settings(&options(), &[], None);
+        assert_eq!(default_s.get("VICTORY_FSR_FRAMEGEN"), None);
+
+        let mut o = options();
+        o.framegen_ready = true;
+        let (s, _) = settings(&o, &[], None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert!(!s.contains_key("VICTORY_DLSS") && !s.contains_key("VICTORY_FRAMEGEN"));
         assert_eq!(get("VICTORY_MENU_DLSS"), Some("off"));
-        // FSR 3 frame generation is made ready instead (the layer says whether it can run)
+        // FSR 3 frame generation is made ready when requested (the layer says whether it can run)
         assert_eq!((get("VICTORY_FSR_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
         assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("auto"));
@@ -542,12 +576,14 @@ mod tests {
 
     #[test]
     fn what_the_menu_saved_goes_over_the_options() {
+        let mut o = options();
+        o.series_x = true;
         let menu = parse_menu(
             "# Saved by the F1 menu\r\nVICTORY_MENU_FRAMEGEN=6\r\nVICTORY_MENU_CONSOLE=series-s\r\n\
              VICTORY_MENU_DLSS=performance\r\nVICTORY_MENU_FPS=60\r\nVICTORY_BVH_BUILDER=\r\n\
              VICTORY_AMBIENT=0.5\r\nVICTORY_EARLY_DEPTH=\r\nnot a setting=1\r\n",
         );
-        let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")));
+        let (s, series_s) = settings(&o, &menu, Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
         assert!(series_s);
         // the Series S profile has no picture size of its own
@@ -564,7 +600,7 @@ mod tests {
     #[test]
     fn options_and_set_are_applied() {
         let mut o = options();
-        (o.res, o.dlss, o.framegen, o.fps) = ("1080to1440".to_owned(), "off".to_owned(), Some(4), 30);
+        (o.series_x, o.res, o.dlss, o.framegen, o.fps) = (true, "1080to1440".to_owned(), "off".to_owned(), Some(4), 30);
         o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned()];
         let (s, _) = settings(&o, &[], Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
@@ -580,5 +616,16 @@ mod tests {
         assert_eq!(stamp(0), "19700101-000000");
         assert_eq!(stamp(1_795_753_200), "20261127-042000");
         assert_eq!(stamp(951_782_400), "20000229-000000");
+    }
+
+    #[test]
+    fn ultraperformance_dlss_and_64kb_card_buffers_are_supported() {
+        let mut o = options();
+        o.dlss = "ultraperformance".to_owned();
+        let (s, _) = settings(&o, &[], Some(Path::new(r"C:\nvidia")));
+        assert_eq!(s.get("VICTORY_CARD_BUFFERS_MIN_KB").map(String::as_str), Some("64"));
+        assert_eq!(s.get("VICTORY_DLSS_MODE").map(String::as_str), Some("ultraperformance"));
+        assert_eq!(s.get("VICTORY_MENU_DLSS").map(String::as_str), Some("ultraperformance"));
+        assert!(DLSS_MODES.contains(&"ultraperformance"));
     }
 }
